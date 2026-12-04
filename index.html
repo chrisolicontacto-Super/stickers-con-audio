@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sticker con audio</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#f4f7f5;color:#1b1b1b}
+  h1{font-size:1.4rem;margin:.2em 0}
+  h2{font-size:1.1rem;margin-top:28px}
+  label{display:block;margin:16px 0 4px;font-weight:600}
+  input{width:100%;font-size:1rem;box-sizing:border-box}
+  button{width:100%;padding:14px;font-size:1.05rem;border:0;border-radius:10px;background:#1fa855;color:#fff;margin-top:12px}
+  button:disabled{background:#9bbfa8}
+  button.sec{background:#fff;color:#137a3c;border:2px solid #1fa855}
+  canvas,video{width:100%;max-width:256px;display:block;margin:14px auto;border-radius:12px;background:#fff;box-shadow:0 1px 4px #0003}
+  #msg{min-height:1.4em;margin-top:12px}
+  .err{color:#b00020}
+  ol{padding-left:1.2em;line-height:1.6}
+</style>
+</head>
+<body>
+<h1>Sticker con audio para WhatsApp</h1>
+<p>Elige una foto y un audio. Sale un video cuadrado de máximo 5 segundos que WhatsApp convierte en sticker con sonido. Todo pasa en tu teléfono: no se sube nada.</p>
+
+<label for="foto">1. Foto</label>
+<input id="foto" type="file" accept="image/*">
+<label for="audio">2. Audio (MP3, M4A, WAV, OGG…)</label>
+<input id="audio" type="file" accept="audio/*,.opus,.ogg,.m4a">
+<label for="inicio">3. Empieza en el segundo</label>
+<input id="inicio" type="number" min="0" step="0.5" value="0" inputmode="decimal">
+
+<canvas id="lienzo" width="512" height="512"></canvas>
+<button id="crear" disabled>Crear video</button>
+<p id="msg" role="status"></p>
+
+<div id="salida" hidden>
+  <video id="vista" controls playsinline></video>
+  <button id="bajar">Descargar video</button>
+  <button id="compartir" class="sec" hidden>Compartir / guardar en Fotos</button>
+</div>
+
+<h2>Después, en WhatsApp</h2>
+<ol>
+  <li>Guarda el video en tu galería (en iPhone: Compartir → Guardar video).</li>
+  <li>Abre un chat → ícono de stickers → <b>Crear sticker</b>.</li>
+  <li>Elige el video que acabas de guardar.</li>
+  <li>Toca el botón de sonido (arriba) → <b>Sonido original</b> → <b>Usar este sonido</b>.</li>
+  <li>Envíalo. Queda en tus stickers con su sonido.</li>
+</ol>
+<p><small>¿No ves el botón de sonido? WhatsApp activa la función por cuenta y poco a poco: actualiza la app y espera. Ninguna app externa puede meter el sonido por su cuenta; siempre pasa por “Crear sticker”.</small></p>
+
+<script type="importmap">{"imports":{"mediabunny":"https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/+esm"}}</script>
+<script type="module">
+import { Output, Mp4OutputFormat, BufferTarget, CanvasSource, AudioBufferSource, Quality,
+         canEncodeAudio, Input, BlobSource, ALL_FORMATS } from 'mediabunny';
+
+const MAX_S = 5, FPS = 10, $ = id => document.getElementById(id);  // WhatsApp keeps 5 s of a video's sound
+const canvas = $('lienzo'), ctx = canvas.getContext('2d');
+let img = null, sound = null, blob = null, url = null, aacReady = false;
+const inClaude = !!window.claude;  // as a Claude page, downloads go through the "downloads" capability
+const dlP = inClaude ? window.claude.use('downloads') : Promise.resolve(null);
+
+const say = (text, err = false) => { $('msg').textContent = text; $('msg').className = err ? 'err' : ''; };
+const ready = () => { $('crear').disabled = !(img && sound); };
+
+function drawCover(src) {  // centered square crop
+  const s = Math.min(src.width, src.height);
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 512, 512);
+  ctx.drawImage(src, (src.width - s) / 2, (src.height - s) / 2, s, s, 0, 0, 512, 512);
+}
+
+function clip(buf, start) {
+  const sr = buf.sampleRate, from = Math.floor(start * sr), len = Math.min(buf.length - from, MAX_S * sr);
+  const out = new AudioBuffer({ length: len, numberOfChannels: buf.numberOfChannels, sampleRate: sr });
+  for (let c = 0; c < buf.numberOfChannels; c++) out.copyToChannel(buf.getChannelData(c).subarray(from, from + len), c);
+  return out;
+}
+
+async function ensureAac(force = false) {  // iPhone/Firefox lack a native AAC encoder
+  if (aacReady) return;
+  if (force || !(await canEncodeAudio('aac'))) {
+    // raw bundle keeps its bare "mediabunny" import, so the import map hands it the same instance
+    const { registerAacEncoder } = await import('https://cdn.jsdelivr.net/npm/@mediabunny/aac-encoder@1.66.5/dist/bundles/mediabunny-aac-encoder.mjs');
+    registerAacEncoder();
+  }
+  aacReady = true;
+}
+
+async function makeSticker(audio) {  // canvas + audio -> MP4 (H.264 + AAC)
+  const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
+  const video = new CanvasSource(canvas, { codec: 'avc', quality: new Quality('medium') });
+  const track = new AudioBufferSource({ codec: 'aac', quality: new Quality('medium') });
+  output.addVideoTrack(video, { frameRate: FPS });
+  output.addAudioTrack(track);
+  await output.start();
+  const frames = Math.ceil(audio.duration * FPS);
+  for (let i = 0; i < frames; i++) await video.add(i / FPS, 1 / FPS);
+  await track.add(audio);
+  await output.finalize();
+  return new Blob([output.target.buffer], { type: 'video/mp4' });
+}
+
+const asFile = () => new File([blob], `sticker-${Date.now()}.mp4`, { type: 'video/mp4' });
+
+$('foto').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try { img = await createImageBitmap(f); drawCover(img); say(''); }
+  catch { img = null; say('No pude abrir esa foto. Prueba con JPG o PNG.', true); }
+  ready();
+};
+
+$('audio').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    sound = await new OfflineAudioContext(1, 1, 48000).decodeAudioData(await f.arrayBuffer());
+    say(`Audio de ${sound.duration.toFixed(1)} s. Se usan máximo ${MAX_S} s.`);
+  } catch { sound = null; say('No pude leer ese audio. Prueba con MP3 o M4A.', true); }
+  ready();
+};
+
+$('crear').onclick = async () => {
+  const start = Math.max(0, Number($('inicio').value) || 0);
+  if (start >= sound.duration - 0.1) return say(`El audio dura ${sound.duration.toFixed(1)} s: pon un inicio menor.`, true);
+  if (typeof VideoEncoder === 'undefined') return say('Este navegador no puede crear videos. Usa Chrome o Safari actualizado.', true);
+  $('crear').disabled = true; say('Creando…');
+  try {
+    await ensureAac();
+    drawCover(img);
+    blob = await makeSticker(clip(sound, start));
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(blob);
+    $('vista').src = url; $('salida').hidden = false;
+    $('compartir').hidden = inClaude || !navigator.canShare?.({ files: [asFile()] });
+    say(`Listo (${Math.round(blob.size / 1024)} KB). Guárdalo y sigue los pasos de abajo.`);
+  } catch (err) { say('No se pudo crear el video: ' + err.message, true); }
+  ready();
+};
+
+$('bajar').onclick = async () => {
+  const name = asFile().name, dl = await dlP;
+  if (!inClaude) { const a = document.createElement('a'); a.href = url; a.download = name; return a.click(); }
+  if (!dl) return say('Esta vista no deja descargar (sin permiso de descargas).', true);
+  try { const r = await dl.save({ filename: name, data: blob }); say('Guardado (' + r?.status + '). Sigue los pasos de abajo.'); }
+  catch (e) { say('No se pudo guardar: ' + (e?.code || '') + ' ' + (e?.message || e), true); }
+};
+$('compartir').onclick = () => navigator.share({ files: [asFile()] }).catch(() => {});
+
+// Self-check: open with #prueba (or #prueba-wasm to force the iPhone AAC path)
+if (location.hash.startsWith('#prueba')) {
+  ctx.fillStyle = '#e33'; ctx.fillRect(0, 0, 512, 512);
+  const sr = 48000, tone = new AudioBuffer({ length: sr * 7, numberOfChannels: 1, sampleRate: sr });
+  tone.getChannelData(0).forEach((_, i, a) => { a[i] = 0.3 * Math.sin(2 * Math.PI * 440 * i / sr); });
+  await ensureAac(location.hash === '#prueba-wasm');
+  const b = await makeSticker(clip(tone, 1));
+  const input = new Input({ source: new BlobSource(b), formats: ALL_FORMATS });
+  const v = await input.getPrimaryVideoTrack(), a = await input.getPrimaryAudioTrack(), d = await input.computeDuration();
+  const ok = v.codec === 'avc' && v.displayWidth === 512 && v.displayHeight === 512 && a.codec === 'aac' && d > 4.9 && d <= 5.05;
+  blob = b; url = URL.createObjectURL(b); $('vista').src = url; $('salida').hidden = false;  // lets the download be tried
+  say(`PRUEBA ${ok ? 'OK' : 'FALLÓ'}:${v.codec} ${v.displayWidth}x${v.displayHeight}, ${a.codec}, ${d.toFixed(2)} s, ${Math.round(b.size / 1024)} KB`, !ok);
+}
+</script>
+</body>
+</html>
